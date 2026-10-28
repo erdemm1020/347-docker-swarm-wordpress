@@ -1,0 +1,150 @@
+
+services:
+
+  # ---------- Base de données ----------
+  db:
+    # image officielle mariadb 12.0.1 (sur docker hub elle existe seulement en "12.0.1-rc")
+    image: mariadb:12.0.1-rc
+    environment:
+      # base créée au premier démarrage
+      MARIADB_DATABASE: wordpress
+      # utilisateur pour wordpress
+      MARIADB_USER: wp_user
+      # les mots de passe sont lus depuis les secrets, pas en clair
+      MARIADB_PASSWORD_FILE: /run/secrets/db_wp_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+      # met à jour les données si elles viennent d'une ancienne version de mariadb
+      MARIADB_AUTO_UPGRADE: "1"
+    # secrets montés dans /run/secrets/
+    secrets:
+      - db_root_password
+      - db_wp_password
+    # volume pour garder les données de la base
+    volumes:
+      - db_data:/var/lib/mysql
+    # seulement sur le réseau backend, nginx ne peut pas accéder à la base
+    networks:
+      - backend
+    # vérifie que mariadb accepte les connexions
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s      # toutes les 10 secondes
+      timeout: 5s        # échec si ça prend plus de 5s
+      retries: 5         # unhealthy après 5 échecs
+      start_period: 30s  # temps laissé pour le démarrage
+    deploy:
+      # une seule réplique, sinon 2 mariadb écriraient dans le même volume
+      replicas: 1
+      placement:
+        constraints:
+          # toujours sur le manager (label db=true) car le volume est local à ce noeud
+          - node.labels.db == true
+      restart_policy:
+        # redémarre dans tous les cas (avec on-failure les conteneurs ne revenaient pas après un reboot)
+        condition: any
+        delay: 5s
+
+  # ---------- WordPress ----------
+  wordpress:
+    # image officielle wordpress 6.8.2 en php-fpm alpine (écoute sur le port 9000)
+    image: wordpress:6.8.2-fpm-alpine
+    environment:
+      # "db" = nom du service mariadb, résolu par le dns de swarm
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wp_user
+      # même secret que dans mariadb
+      WORDPRESS_DB_PASSWORD_FILE: /run/secrets/db_wp_password
+    secrets:
+      - db_wp_password
+    # code wordpress sur le volume nfs partagé, comme ça tous les noeuds ont les mêmes fichiers et médias
+    volumes:
+      - wp_code:/var/www/html
+    # frontend pour nginx et backend pour la base
+    networks:
+      - frontend
+      - backend
+    deploy:
+      # 3 répliques réparties sur les 3 noeuds, si un noeud tombe les autres continuent
+      replicas: 3
+      update_config:
+        parallelism: 1           # met à jour une réplique à la fois
+        delay: 10s               # attend 10s entre chaque
+        order: start-first       # démarre la nouvelle avant d'arrêter l'ancienne
+        failure_action: rollback # revient en arrière si la mise à jour plante
+      restart_policy:
+        condition: any
+        delay: 5s
+
+  # ---------- Nginx ----------
+  nginx:
+    # image officielle nginx 1.28.0 avec alpine 3.21
+    image: nginx:1.28.0-alpine3.21
+    # nginx.conf stocké dans swarm avec "docker config create", envoyé à tous les noeuds
+    configs:
+      - source: nginx_conf
+        target: /etc/nginx/nginx.conf
+        mode: 0444  # lecture seule
+    # même volume que wordpress mais en lecture seule, pour servir les fichiers statiques
+    volumes:
+      - wp_code:/var/www/html:ro
+    # seulement frontend
+    networks:
+      - frontend
+    ports:
+      - target: 80        # port dans le conteneur
+        published: 80     # port ouvert sur chaque noeud
+        protocol: tcp
+        # ingress = routing mesh, le port 80 marche sur n'importe quel noeud et swarm répartit la charge
+        mode: ingress
+    deploy:
+      # 2 répliques pour que le site reste dispo si une tombe
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+        failure_action: rollback
+      restart_policy:
+        # aussi utile si nginx démarre avant wordpress et s'arrête
+        condition: any
+        delay: 5s
+
+# 2 réseaux overlay pour que les conteneurs communiquent entre les noeuds
+networks:
+  frontend:   # nginx <-> wordpress
+    driver: overlay
+    attachable: false  # seulement les services de la stack peuvent s'y connecter
+  backend:    # wordpress <-> mariadb
+    driver: overlay
+    attachable: false
+
+volumes:
+  # données mariadb, local au manager
+  db_data:
+    # nom fixe, j'ai pris un nouveau nom car l'ancien volume avait été créé avec mariadb 11.4
+    name: wp_stack_db_data_v12
+    driver: local
+  # code wordpress, monté en nfs depuis le manager sur chaque noeud
+  wp_code:
+    # nouveau nom car l'ancien volume avait été créé sans les options nfs
+    name: wp_stack_wp_code_nfs
+    driver: local
+    driver_opts:
+      type: nfs
+      # ip du manager (serveur nfs), lecture/écriture, nfs v4
+      o: "addr=192.168.139.187,rw,nfsvers=4"
+      # dossier partagé sur le manager
+      device: ":/srv/nfs/wp_code"
+
+# secrets créés avant avec "docker secret create" (external = pas créés par la stack)
+secrets:
+  db_root_password:
+    external: true
+  db_wp_password:
+    external: true
+
+# config créée avant avec "docker config create nginx_conf nginx.conf"
+configs:
+  nginx_conf:
+    external: true

@@ -1,0 +1,89 @@
+services:
+  # l'application web
+  app:
+    image: swarmpit/swarmpit:latest
+    environment:
+      - SWARMPIT_DB=http://db:5984            # base couchdb
+      - SWARMPIT_INFLUXDB=http://influxdb:8086 # base pour les stats
+    volumes:
+      # accès à docker en lecture seule pour lire l'état du cluster
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - target: 8080   # port de swarmpit
+        published: 888 # port ouvert sur les noeuds
+        protocol: tcp
+        mode: ingress
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          # doit être sur le manager pour avoir accès à l'api swarm
+          - node.role == manager
+      restart_policy:
+        condition: any
+        delay: 10s
+
+  # base couchdb (comptes et paramètres)
+  db:
+    image: treehouses/couchdb:2.3.1
+    volumes:
+      - db_data:/opt/couchdb/data
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          # sur le manager car le volume est local
+          - node.role == manager
+      restart_policy:
+        condition: any
+        delay: 10s
+
+  # base influxdb (statistiques cpu / ram)
+  influxdb:
+    image: influxdb:1.8
+    volumes:
+      - influx_data:/var/lib/influxdb
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+        delay: 10s
+
+  # agent qui récupère les infos de chaque noeud
+  agent:
+    image: swarmpit/agent:latest
+    environment:
+      - DOCKER_API_VERSION=1.44
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - net
+    deploy:
+      # global = un agent sur chaque noeud
+      mode: global
+      labels:
+        swarmpit.agent: "true"
+      restart_policy:
+        condition: any
+        delay: 10s
+
+networks:
+  # réseau créé à la main avant le déploiement
+  net:
+    external: true
+    name: swarmpit_net
+
+volumes:
+  db_data:
+    driver: local
+  influx_data:
+    driver: local
